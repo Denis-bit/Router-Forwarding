@@ -70,18 +70,71 @@ void arp_reply(struct arp_hdr *request, struct ether_hdr *eth_req, int interface
 	send_to_link(sizeof(struct ether_hdr) + sizeof(struct arp_hdr), buf, interface);
 }
 
-struct route_table_entry *get_best_route(struct route_table_entry *rtable, int rtable_size, uint32_t destination_ip)
+
+struct bucket
 {
-	struct route_table_entry *best = NULL;
-	for (int i = 0; i < rtable_size; i++)
+	uint32_t mask;
+	int start;
+	int end;
+};
+
+static struct bucket buckets[33];
+static int num_buckets;
+
+static int cmp_entries(const void *a, const void *b)
+{
+	const struct route_table_entry *x = a, *y = b;
+	uint32_t mx = ntohl(x->mask), my = ntohl(y->mask);
+
+	if (mx != my)
+		return (mx > my) ? -1 : 1;
+
+	uint32_t px = ntohl(x->prefix), py = ntohl(y->prefix);
+	if (px != py)
+		return (px < py) ? -1 : 1;
+	return 0;
+}
+
+void build_route_index(struct route_table_entry *rtable, int rtable_size)
+{
+	qsort(rtable, rtable_size, sizeof(struct route_table_entry), cmp_entries);
+
+	num_buckets = 0;
+	int i = 0;
+	while (i < rtable_size)
 	{
-		if ((destination_ip & rtable[i].mask) == rtable[i].prefix)
+		int j = i;
+		while (j < rtable_size && rtable[j].mask == rtable[i].mask)
+			j++;
+		buckets[num_buckets].mask = rtable[i].mask;
+		buckets[num_buckets].start = i;
+		buckets[num_buckets].end = j;
+		num_buckets++;
+		i = j;
+	}
+}
+
+struct route_table_entry *get_best_route(struct route_table_entry *rtable, uint32_t destination_ip)
+{
+	for (int b = 0; b < num_buckets; b++)
+	{
+		uint32_t target = ntohl(destination_ip & buckets[b].mask);
+
+		int lo = buckets[b].start, hi = buckets[b].end - 1;
+		while (lo <= hi)
 		{
-			if (!best || ntohl(best->mask) < ntohl(rtable[i].mask))
-				best = &rtable[i];
+			int mid = lo + (hi - lo) / 2;
+			uint32_t p = ntohl(rtable[mid].prefix);
+
+			if (p == target)
+				return &rtable[mid];
+			if (p < target)
+				lo = mid + 1;
+			else
+				hi = mid - 1;
 		}
 	}
-	return best;
+	return NULL;
 }
 
 int main(int argc, char *argv[])
@@ -94,6 +147,7 @@ int main(int argc, char *argv[])
 
 	struct route_table_entry *rtable = malloc(sizeof(struct route_table_entry) * 80000);
 	int rtable_size = read_rtable(argv[1], rtable);
+	build_route_index(rtable, rtable_size);
 
 	while (1)
 	{
@@ -210,7 +264,7 @@ int main(int argc, char *argv[])
 		ip->ttl--;
 		ip->checksum = 0;
 		ip->checksum = htons(checksum((uint16_t *)ip, sizeof(struct ip_hdr)));
-		struct route_table_entry *best_route = get_best_route(rtable, rtable_size, ip->dest_addr);
+		struct route_table_entry *best_route = get_best_route(rtable, ip->dest_addr);
 		if (!best_route)
 		{
 			char buf[MAX_PACKET_LEN] = {0};
